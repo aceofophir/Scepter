@@ -1,0 +1,45 @@
+// Values shared by both drivers.
+import bytes from "bytes"
+import { ConfigError } from "./errors"
+
+export const NUL = bytes.fromArray([0])
+
+// Wrap binary data so it is sent as bytes: db.query(sql, [blob(data)])
+export class Blob {
+  data = ""
+  constructor(data) {
+    if (typeof data != "string") { throw new ConfigError("blob() needs a string of bytes") }
+    this.data = data
+  }
+}
+export function blob(data) { return new Blob(data) }
+
+// Integers too large to be exact as numbers stay strings.
+export function integer(text) {
+  const n = Number.parse(text)
+  if (text.length < 16) { return n }
+  return Math.abs(n) <= Number.MAX_SAFE_INTEGER && `${n}` == text ? n : text
+}
+
+export function float(text) {
+  return Number.parse(text) ?? text          // NaN and Infinity stay strings
+}
+
+export function parseJson(text) {
+  try {
+    return JSON.parse(text)
+  } catch (e) {
+    return text                              // e.g. numbers beyond Ophir's range
+  }
+}
+
+export function makeResult(command) {
+  return { rows: [], fields: [], rowCount: 0, insertId: null, command, warnings: 0 }
+}
+
+export function makeRow(fields, values, asArray) {
+  if (asArray) { return values }
+  const row = {}
+  for (let i = 0; i < fields.length; i++) { row[fields[i].name] = values[i] }
+  return row
+}

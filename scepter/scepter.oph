@@ -1,0 +1,35 @@
+// Scepter: async drivers for PostgreSQL, MariaDB and MySQL.
+import { configure } from "./config"
+import { PostgresConnection } from "./postgres"
+import { MysqlConnection } from "./mysql"
+import { Pool } from "./pool"
+import { blob, Blob } from "./types"
+import {
+  ScepterError, ConfigError, ConnectionError, AuthenticationError, TlsError, ProtocolError,
+  TimeoutError, PoolError, TransactionError, QueryError, UniqueViolationError,
+  ForeignKeyViolationError, NotNullViolationError, CheckViolationError, QuerySyntaxError,
+  UndefinedObjectError, PermissionError, DeadlockError, SerializationError, LockTimeoutError,
+} from "./errors"
+
+async function openConnection(config) {
+  const conn = config.driver == "postgres" ? new PostgresConnection(config) : new MysqlConnection(config)
+  return await conn.connect()
+}
+
+// connect("postgres://user:pass@host/db") or connect({ driver: "mariadb", user: "app" })
+export async function connect(source, overrides = {}) {
+  return await openConnection(configure(source, overrides))
+}
+
+export function createPool(source, overrides = {}) {
+  const config = configure(source, overrides)
+  return new Pool(config, () => openConnection(config))
+}
+
+export {
+  blob, Blob, Pool,
+  ScepterError, ConfigError, ConnectionError, AuthenticationError, TlsError, ProtocolError,
+  TimeoutError, PoolError, TransactionError, QueryError, UniqueViolationError,
+  ForeignKeyViolationError, NotNullViolationError, CheckViolationError, QuerySyntaxError,
+  UndefinedObjectError, PermissionError, DeadlockError, SerializationError, LockTimeoutError,
+}

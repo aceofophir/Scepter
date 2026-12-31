@@ -1,0 +1,246 @@
+// What both drivers share: one statement at a time, timeouts, transactions.
+import {
+  ScepterError, ConfigError, ConnectionError, TimeoutError, ProtocolError, QueryError,
+  TransactionError, DeadlockError,
+} from "./errors"
+
+export class Mutex {
+  held = false
+  waiters = []
+
+  // Resolves once the lock is ours. Rejects after `timeout` ms (0 = wait for ever).
+  acquire(timeout) {
+    if (!this.held) {
+      this.held = true
+      return Promise.resolve(true)
+    }
+    return new Promise((resolve, reject) => {
+      const waiter = { resolve, timer: null }
+      if (timeout > 0) {
+        waiter.timer = setTimeout(() => {
+          this.waiters = this.waiters.filter((w) => w != waiter)
+          reject(new TimeoutError("timed out waiting for the connection to be free " +
+            "(inside a transaction, use tx.query, not db.query)"))
+        }, timeout)
+      }
+      this.waiters.push(waiter)
+    })
+  }
+
+  release() {
+    if (this.waiters.length == 0) {
+      this.held = false
+      return
+    }
+    const next = this.waiters.shift()
+    clearTimeout(next.timer)
+    next.resolve(true)
+  }
+}
+
+// Turn socket errors and unexpected failures into Scepter errors.
+export function translate(e) {
+  if (e instanceof ScepterError) { return e }
+  if (e instanceof IOError) {
+    if (e.code == "ETIMEDOUT") { return new TimeoutError("the database did not answer in time", e) }
+    return new ConnectionError(e.message, e.code, e)
+  }
+  return new ProtocolError(`unexpected failure: ${e}`, e)
+}
+
+export class Connection {
+  config = null
+  sock = null
+  mutex = null
+  closed = false
+  inTransaction = false
+  serverVersion = ""
+  deadline = 0
+  savepoints = 0
+
+  constructor(config) {
+    this.config = config
+    this.mutex = new Mutex()
+  }
+
+  // Milliseconds allowed for the next socket operation; 0 means no limit.
+  timeLeft() {
+    if (this.deadline == 0) { return 0 }
+    return Math.max(1, this.deadline - Date.now())
+  }
+
+  // Drop the connection without saying goodbye.
+  destroy() {
+    this.closed = true
+    if (this.sock != null) { this.sock.close() }
+  }
+
+  isUsable() {
+    return !this.closed && this.sock != null && this.sock.isAlive()
+  }
+
+  // Run one protocol exchange. A QueryError means the server answered properly and the
+  // connection is fine. Anything else may leave half a reply unread, so drop it.
+  async exchange(work, sql) {
+    if (this.closed) { throw new ConnectionError("the connection is closed", "ECLOSED") }
+    const limit = this.config.queryTimeout
+    this.deadline = limit > 0 ? Date.now() + limit : 0
+    try {
+      return await work()
+    } catch (e) {
+      const error = translate(e)
+      if (error instanceof QueryError) { error.sql = sql }
+      else if (!(error instanceof ConfigError)) { this.destroy() }
+      throw error
+    }
+  }
+
+  async locked(work) {
+    await this.mutex.acquire(this.config.lockTimeout)
+    try {
+      return await work()
+    } finally {
+      this.mutex.release()
+    }
+  }
+
+  // query(sql, params = [], { rowMode: "array" })
+  async query(sql, params = [], options = {}) {
+    check(sql, params)
+    return await this.locked(() => this.exchange(() => this.run(sql, params, options), sql))
+  }
+
+  // Run a script of several statements, without parameters. Returns the last result.
+  async exec(sql) {
+    check(sql, [])
+    return await this.locked(() => this.exchange(() => this.runScript(sql), sql))
+  }
+
+  async ping() {
+    await this.locked(() => this.exchange(() => this.runPing(), null))
+    return true
+  }
+
+  // transaction(async (tx) => { ... }, { isolation: "serializable" })
+  async transaction(work, options = {}) {
+    const begin = this.beginStatements(options)
+    return await this.locked(async () => {
+      try {
+        for (const sql of begin) { await this.exchange(() => this.runScript(sql), sql) }
+        const tx = new Transaction(this)
+        return await tx.complete(work, "COMMIT", "ROLLBACK")
+      } finally {
+        if (this.inTransaction) { this.destroy() }     // never hand on an open transaction
+      }
+    })
+  }
+
+  async close() {
+    if (this.closed) { return }
+    try {
+      await this.locked(() => this.goodbye())
+    } catch (e) {
+      // the server may already be gone
+    } finally {
+      this.destroy()
+    }
+  }
+}
+
+export function check(sql, params) {
+  if (typeof sql != "string" || sql.trim() == "") { throw new ConfigError("sql must be a non-empty string") }
+  if (!Array.isArray(params)) { throw new ConfigError("params must be an array") }
+}
+
+// Passed to the transaction callback. Nested transactions become savepoints.
+export class Transaction {
+  conn = null
+  mutex = null
+  done = false
+  failure = null       // set when the server has already thrown the transaction away
+
+  constructor(conn) {
+    this.conn = conn
+    this.mutex = new Mutex()
+  }
+
+  async use(work) {
+    await this.mutex.acquire(this.conn.config.lockTimeout)
+    try {
+      if (this.done) { throw new TransactionError("this transaction has already finished") }
+      if (this.failure != null) {
+        throw new TransactionError("the server rolled this transaction back", this.failure)
+      }
+      return await work()
+    } catch (e) {
+      // MariaDB and MySQL roll everything back on deadlock and carry on in autocommit
+      if (e instanceof DeadlockError && this.conn.config.driver == "mysql") { this.failure = e }
+      throw e
+    } finally {
+      this.mutex.release()
+    }
+  }
+
+  async query(sql, params = [], options = {}) {
+    check(sql, params)
+    return await this.use(() => this.conn.exchange(() => this.conn.run(sql, params, options), sql))
+  }
+
+  async exec(sql) {
+    check(sql, [])
+    return await this.use(() => this.conn.exchange(() => this.conn.runScript(sql), sql))
+  }
+
+  async transaction(work) {
+    return await this.use(async () => {
+      this.conn.savepoints++
+      const name = `scepter_${this.conn.savepoints}`
+      const sql = `SAVEPOINT ${name}`
+      await this.conn.exchange(() => this.conn.runScript(sql), sql)
+      const child = new Transaction(this.conn)
+      try {
+        return await child.complete(work, `RELEASE SAVEPOINT ${name}`, `ROLLBACK TO SAVEPOINT ${name}`)
+      } finally {
+        if (child.failure != null) { this.failure = child.failure }
+      }
+    })
+  }
+
+  async finish(sql) {
+    const result = await this.conn.exchange(() => this.conn.runScript(sql), sql)
+    // PostgreSQL answers COMMIT with ROLLBACK when an earlier statement failed
+    if (sql == "COMMIT" && result.command == "ROLLBACK") {
+      throw new TransactionError("not committed: a statement in the transaction had failed")
+    }
+  }
+
+  async complete(work, commit, rollback) {
+    let value = null
+    try {
+      value = await work(this)
+      // wait for statements the callback started but did not await
+      await this.mutex.acquire(0)
+      this.done = true
+      this.mutex.release()          // late callers get "already finished" at once
+      if (this.failure != null) {
+        throw new TransactionError("not committed: the server rolled the transaction back", this.failure)
+      }
+      await this.finish(commit)
+    } catch (e) {
+      this.done = true              // queued statements are refused from here on
+      await this.mutex.acquire(0)   // the one already running finishes first
+      this.mutex.release()
+      // after a MariaDB or MySQL deadlock the savepoint no longer exists
+      const gone = this.failure != null && rollback.startsWith("ROLLBACK TO")
+      if (!gone && !this.conn.closed && this.conn.inTransaction) {
+        try {
+          await this.conn.exchange(() => this.conn.runScript(rollback), rollback)
+        } catch (second) {
+          this.conn.destroy()          // the original error matters more
+        }
+      }
+      throw e
+    }
+    return value
+  }
+}

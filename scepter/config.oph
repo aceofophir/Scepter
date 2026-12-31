@@ -1,0 +1,99 @@
+// Turns a URL or an options object into a complete configuration.
+import url from "url"
+import { ConfigError } from "./errors"
+
+const drivers = {
+  "postgres": "postgres", "postgresql": "postgres",
+  "mysql": "mysql", "mariadb": "mysql",
+}
+
+const modes = ["disable", "prefer", "require", "verify-ca", "verify-full"]
+
+const known = [
+  "driver", "host", "port", "user", "password", "database", "path", "sslmode", "ca", "cert", "key",
+  "connectTimeout", "queryTimeout", "lockTimeout", "allowCleartext", "allowPublicKeyRetrieval",
+  "applicationName", "max", "acquireTimeout",
+]
+
+const numbers = ["port", "connectTimeout", "queryTimeout", "lockTimeout", "max", "acquireTimeout"]
+const flags = ["allowCleartext", "allowPublicKeyRetrieval"]
+
+// scheme://user:password@host:port/database?sslmode=require
+// The URL is never echoed back in errors, because it holds the password.
+function parseUrl(text) {
+  const split = text.split("://")
+  if (split.length < 2) { throw new ConfigError("connection URL needs a scheme such as postgres://") }
+  const out = { driver: split[0] }
+  const main = split.slice(1).join("://").split("?")
+  const query = main.slice(1).join("?")
+  const pieces = main[0].split("/")
+  let authority = pieces[0]
+  const database = pieces.slice(1).join("/")
+  if (database != "") { out.database = url.decode(database) }
+
+  const at = authority.split("@")
+  if (at.length > 1) {
+    const info = at.slice(0, -1).join("@").split(":")
+    out.user = url.decode(info[0])
+    if (info.length > 1) { out.password = url.decode(info.slice(1).join(":")) }
+    authority = at.at(-1)
+  }
+  if (authority.startsWith("[")) {                     // IPv6: [::1]:5432
+    const end = authority.split("]")
+    out.host = end[0].slice(1)
+    if (end[1].startsWith(":")) { out.port = end[1].slice(1) }
+  } else {
+    const hp = authority.split(":")
+    if (hp[0] != "") { out.host = url.decode(hp[0]) }
+    if (hp.length > 1) { out.port = hp[1] }
+  }
+  for (const pair of query.split("&")) {
+    if (pair == "") { continue }
+    const kv = pair.split("=")
+    out[url.decode(kv[0])] = url.decode(kv.slice(1).join("="))
+  }
+  return out
+}
+
+export function configure(source, overrides = {}) {
+  let given = source
+  if (typeof source == "string") { given = parseUrl(source) }
+  if (typeof given != "object" || given == null) { throw new ConfigError("pass a URL or an options object") }
+  const merged = { ...given, ...overrides }
+
+  for (const [key, value] of Object.entries(merged)) {
+    if (!known.includes(key)) { throw new ConfigError(`unknown option '${key}'`) }
+    if (numbers.includes(key) && typeof value == "string") {
+      const n = Number.parse(value)
+      if (n == null) { throw new ConfigError(`option '${key}' must be a number`) }
+      merged[key] = n
+    }
+    if (flags.includes(key) && typeof value == "string") { merged[key] = value == "true" }
+  }
+
+  const driver = drivers[merged.driver ?? ""]
+  if (driver == null) { throw new ConfigError("driver must be postgres, mysql or mariadb") }
+  const sslmode = merged.sslmode ?? (merged.ca != null ? "verify-full" : "prefer")
+  if (!modes.includes(sslmode)) { throw new ConfigError(`sslmode must be one of ${modes.join(", ")}`) }
+
+  const user = merged.user ?? (driver == "postgres" ? "postgres" : "root")
+  return {
+    driver, sslmode, user,
+    host: merged.host ?? "127.0.0.1",
+    port: merged.port ?? (driver == "postgres" ? 5432 : 3306),
+    password: merged.password ?? "",
+    database: merged.database ?? (driver == "postgres" ? user : ""),
+    path: merged.path,
+    ca: merged.ca,
+    cert: merged.cert,
+    key: merged.key,
+    connectTimeout: merged.connectTimeout ?? 10_000,
+    queryTimeout: merged.queryTimeout ?? 0,
+    lockTimeout: merged.lockTimeout ?? 30_000,
+    allowCleartext: merged.allowCleartext ?? false,
+    allowPublicKeyRetrieval: merged.allowPublicKeyRetrieval ?? false,
+    applicationName: merged.applicationName ?? "scepter",
+    max: merged.max ?? 10,
+    acquireTimeout: merged.acquireTimeout ?? 10_000,
+  }
+}

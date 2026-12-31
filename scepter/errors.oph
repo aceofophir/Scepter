@@ -1,0 +1,152 @@
+// Every error thrown by Scepter is a ScepterError.
+//
+//   ScepterError
+//     ConfigError          bad options or parameters, nothing was sent
+//     ConnectionError      the connection is unusable
+//       AuthenticationError, TlsError, ProtocolError
+//     TimeoutError         connect or query took too long
+//     PoolError            pool closed, or no free connection in time
+//     TransactionError     the transaction cannot continue or did not commit
+//     QueryError           the server rejected a statement; the connection stays usable
+//       UniqueViolationError, ForeignKeyViolationError, NotNullViolationError,
+//       CheckViolationError, QuerySyntaxError, UndefinedObjectError, PermissionError,
+//       DeadlockError, SerializationError, LockTimeoutError
+
+export class ScepterError extends Error {
+  code = null          // SQLSTATE for server errors, else a short Scepter code
+  cause = null
+
+  constructor(message, code = null, cause = null) {
+    super(message)
+    this.name = "ScepterError"
+    this.code = code
+    this.cause = cause
+  }
+}
+
+export class ConfigError extends ScepterError {
+  constructor(message) { super(message, "ECONFIG"); this.name = "ConfigError" }
+}
+
+export class ConnectionError extends ScepterError {
+  constructor(message, code = "ECONNECTION", cause = null) {
+    super(message, code, cause)
+    this.name = "ConnectionError"
+  }
+}
+
+export class AuthenticationError extends ConnectionError {
+  constructor(message, code = "EAUTH") { super(message, code); this.name = "AuthenticationError" }
+}
+
+export class TlsError extends ConnectionError {
+  constructor(message, cause = null) { super(message, "ETLS", cause); this.name = "TlsError" }
+}
+
+export class ProtocolError extends ConnectionError {
+  constructor(message, cause = null) { super(message, "EPROTOCOL", cause); this.name = "ProtocolError" }
+}
+
+export class TimeoutError extends ScepterError {
+  constructor(message, cause = null) { super(message, "ETIMEDOUT", cause); this.name = "TimeoutError" }
+}
+
+export class PoolError extends ScepterError {
+  constructor(message, code = "EPOOL") { super(message, code); this.name = "PoolError" }
+}
+
+export class TransactionError extends ScepterError {
+  constructor(message, cause = null) {
+    super(message, "ETRANSACTION", cause)
+    this.name = "TransactionError"
+  }
+}
+
+export class QueryError extends ScepterError {
+  errno = null         // MariaDB and MySQL error number
+  detail = null
+  hint = null
+  schema = null
+  table = null
+  column = null
+  constraint = null
+  position = null
+  sql = null           // the statement, never the parameter values
+  retryable = false    // true when running the transaction again may work
+
+  constructor(message, code = null, info = {}) {
+    super(message, code)
+    this.name = "QueryError"
+    this.errno = info.errno
+    this.detail = info.detail
+    this.hint = info.hint
+    this.schema = info.schema
+    this.table = info.table
+    this.column = info.column
+    this.constraint = info.constraint
+    this.position = info.position
+  }
+}
+
+export class UniqueViolationError extends QueryError {
+  constructor(m, c, i) { super(m, c, i); this.name = "UniqueViolationError" }
+}
+export class ForeignKeyViolationError extends QueryError {
+  constructor(m, c, i) { super(m, c, i); this.name = "ForeignKeyViolationError" }
+}
+export class NotNullViolationError extends QueryError {
+  constructor(m, c, i) { super(m, c, i); this.name = "NotNullViolationError" }
+}
+export class CheckViolationError extends QueryError {
+  constructor(m, c, i) { super(m, c, i); this.name = "CheckViolationError" }
+}
+export class QuerySyntaxError extends QueryError {
+  constructor(m, c, i) { super(m, c, i); this.name = "QuerySyntaxError" }
+}
+export class UndefinedObjectError extends QueryError {
+  constructor(m, c, i) { super(m, c, i); this.name = "UndefinedObjectError" }
+}
+export class PermissionError extends QueryError {
+  constructor(m, c, i) { super(m, c, i); this.name = "PermissionError" }
+}
+export class DeadlockError extends QueryError {
+  constructor(m, c, i) { super(m, c, i); this.name = "DeadlockError"; this.retryable = true }
+}
+export class SerializationError extends QueryError {
+  constructor(m, c, i) { super(m, c, i); this.name = "SerializationError"; this.retryable = true }
+}
+export class LockTimeoutError extends QueryError {
+  constructor(m, c, i) { super(m, c, i); this.name = "LockTimeoutError"; this.retryable = true }
+}
+
+const postgresClasses = {
+  "23505": UniqueViolationError, "23503": ForeignKeyViolationError,
+  "23502": NotNullViolationError, "23514": CheckViolationError,
+  "42601": QuerySyntaxError, "42P01": UndefinedObjectError, "42703": UndefinedObjectError,
+  "42883": UndefinedObjectError, "42501": PermissionError,
+  "40P01": DeadlockError, "40001": SerializationError, "55P03": LockTimeoutError,
+}
+
+export function postgresError(f) {
+  const kind = postgresClasses[f.code] ?? QueryError
+  return new kind(f.message ?? "query failed", f.code, f)
+}
+
+// MariaDB and MySQL share SQLSTATE values between unrelated errors, so map by number.
+const mysqlClasses = {
+  "1062": UniqueViolationError, "1586": UniqueViolationError,
+  "1216": ForeignKeyViolationError, "1217": ForeignKeyViolationError,
+  "1451": ForeignKeyViolationError, "1452": ForeignKeyViolationError,
+  "1048": NotNullViolationError, "1364": NotNullViolationError,
+  "3819": CheckViolationError, "4025": CheckViolationError,
+  "1064": QuerySyntaxError, "1149": QuerySyntaxError,
+  "1146": UndefinedObjectError, "1054": UndefinedObjectError, "1305": UndefinedObjectError,
+  "1044": PermissionError, "1142": PermissionError, "1143": PermissionError,
+  "1227": PermissionError,
+  "1213": DeadlockError, "1205": LockTimeoutError,
+}
+
+export function mysqlError(errno, sqlstate, message) {
+  const kind = mysqlClasses[`${errno}`] ?? QueryError
+  return new kind(message, sqlstate, { errno })
+}

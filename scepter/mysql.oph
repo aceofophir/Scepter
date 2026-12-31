@@ -1,0 +1,559 @@
+// The client/server protocol of MariaDB and MySQL.
+import bytes from "bytes"
+import crypto from "crypto"
+import { Connection, translate } from "./connection"
+import { open, secure, trusted, CLEARTEXT_REFUSED } from "./socket"
+import { NUL, Blob, integer, float, parseJson, makeResult, makeRow } from "./types"
+import {
+  ConfigError, ConnectionError, AuthenticationError, TlsError, ProtocolError, QueryError, mysqlError,
+} from "./errors"
+
+const MAX_PACKET = 0xffffff
+
+const CLIENT_LONG_PASSWORD = 0x1
+const CLIENT_LONG_FLAG = 0x4
+const CLIENT_CONNECT_WITH_DB = 0x8
+const CLIENT_PROTOCOL_41 = 0x200
+const CLIENT_SSL = 0x800
+const CLIENT_TRANSACTIONS = 0x2000
+const CLIENT_SECURE_CONNECTION = 0x8000
+const CLIENT_MULTI_RESULTS = 0x20000
+const CLIENT_PS_MULTI_RESULTS = 0x40000
+const CLIENT_PLUGIN_AUTH = 0x80000
+const CLIENT_DEPRECATE_EOF = 0x1000000
+
+const STATUS_IN_TRANSACTION = 0x1
+const STATUS_MORE_RESULTS = 0x8
+
+const le = (n, width) => bytes.packInt(n, width, true)
+const uint = (d, at, width) => bytes.readInt(d, at, width, false, true)
+const byte = (n) => bytes.fromArray([n])
+const zeros = (n) => NUL.repeat(n)
+
+// Reads through one packet payload.
+class Reader {
+  data = ""
+  size = 0
+  at = 0
+
+  constructor(data) {
+    this.data = data
+    this.size = bytes.length(data)
+  }
+
+  int(width, signed = false) {
+    const v = bytes.readInt(this.data, this.at, width, signed, true)
+    this.at += width
+    return v
+  }
+
+  take(n) {
+    const v = bytes.slice(this.data, this.at, this.at + n)
+    this.at += n
+    return v
+  }
+
+  // length-encoded integer; null for the NULL marker 0xfb
+  length() {
+    const first = this.int(1)
+    if (first < 0xfb) { return first }
+    if (first == 0xfb) { return null }
+    if (first == 0xfc) { return this.int(2) }
+    if (first == 0xfd) { return this.int(3) }
+    return this.int(8)
+  }
+
+  string() {
+    const n = this.length()
+    return n == null ? null : this.take(n)
+  }
+
+  cstring() {
+    const end = bytes.indexOf(this.data, NUL, this.at)
+    const stop = end < 0 ? this.size : end
+    const v = bytes.slice(this.data, this.at, stop)
+    this.at = stop + 1
+    return v
+  }
+
+  rest() { return this.take(this.size - this.at) }
+}
+
+function lenenc(data) {
+  const n = bytes.length(data)
+  if (n < 0xfb) { return byte(n) + data }
+  if (n <= 0xffff) { return byte(0xfc) + le(n, 2) + data }
+  if (n <= 0xffffff) { return byte(0xfd) + le(n, 3) + data }
+  return byte(0xfe) + le(n, 8) + data
+}
+
+// ---- values -------------------------------------------------------------------
+const integerWidths = { "1": 1, "2": 2, "3": 4, "8": 8, "9": 4, "13": 2 }
+
+function decodeText(field, text) {
+  const type = field.type
+  if (integerWidths[`${type}`] != null) { return integer(text) }
+  if (type == 4 || type == 5) { return float(text) }
+  if (type == 245) { return parseJson(text) }
+  if (type == 16) { return bitValue(text) }
+  return text                        // decimals, dates, strings and binary data
+}
+
+function bitValue(data) {
+  return bytes.readInt(data, 0, bytes.length(data), false, false)
+}
+
+const two = (n) => `${n}`.padStart(2, "0")
+
+function fraction(micro, decimals) {
+  if (decimals == 0 || decimals > 6) { return "" }
+  return "." + `${micro}`.padStart(6, "0").slice(0, decimals)
+}
+
+function readDate(r, field) {
+  const size = r.int(1)
+  const year = size >= 4 ? r.int(2) : 0
+  const month = size >= 4 ? r.int(1) : 0
+  const day = size >= 4 ? r.int(1) : 0
+  const hour = size >= 7 ? r.int(1) : 0
+  const minute = size >= 7 ? r.int(1) : 0
+  const second = size >= 7 ? r.int(1) : 0
+  const micro = size >= 11 ? r.int(4) : 0
+  const date = `${`${year}`.padStart(4, "0")}-${two(month)}-${two(day)}`
+  if (field.type == 10) { return date }
+  return `${date} ${two(hour)}:${two(minute)}:${two(second)}${fraction(micro, field.decimals)}`
+}
+
+function readTime(r, field) {
+  const size = r.int(1)
+  const negative = size > 0 ? r.int(1) == 1 : false
+  const days = size > 0 ? r.int(4) : 0
+  const hour = size > 0 ? r.int(1) : 0
+  const minute = size > 0 ? r.int(1) : 0
+  const second = size > 0 ? r.int(1) : 0
+  const micro = size > 8 ? r.int(4) : 0
+  const sign = negative ? "-" : ""
+  return `${sign}${two(days * 24 + hour)}:${two(minute)}:${two(second)}${fraction(micro, field.decimals)}`
+}
+
+function readBinary(r, field) {
+  const type = field.type
+  const width = integerWidths[`${type}`]
+  if (width != null) { return r.int(width, !field.unsigned) }
+  if (type == 4 || type == 5) {
+    const size = type == 4 ? 4 : 8
+    const v = bytes.readFloat(r.data, r.at, size)
+    r.at += size
+    return v
+  }
+  if (type == 7 || type == 10 || type == 12) { return readDate(r, field) }
+  if (type == 11) { return readTime(r, field) }
+  const data = r.string()
+  if (type == 245) { return parseJson(data) }
+  if (type == 16) { return bitValue(data) }
+  return data
+}
+
+// [type, encoded value] for a prepared statement parameter
+function parameter(value) {
+  if (value == null) { return [6, ""] }
+  if (typeof value == "boolean") { return [1, byte(value ? 1 : 0)] }
+  if (typeof value == "number") {
+    if (Number.isInteger(value) && Math.abs(value) <= Number.MAX_SAFE_INTEGER) { return [8, le(value, 8)] }
+    return [5, bytes.packDouble(value)]
+  }
+  if (typeof value == "string") { return [0xfd, lenenc(value)] }
+  if (value instanceof Blob) { return [0xfc, lenenc(value.data)] }
+  if (typeof value == "object") { return [0xfd, lenenc(JSON.stringify(value))] }
+  throw new ConfigError(`cannot send a ${typeof value} as a parameter`)
+}
+
+// ---- password scrambles -------------------------------------------------------
+function scramble(plugin, password, salt) {
+  if (password == "") { return "" }
+  const sha = (alg, data) => bytes.fromHex(crypto.hash(alg, data))
+  if (plugin == "mysql_native_password") {
+    const once = sha("sha1", password)
+    return bytes.xor(once, sha("sha1", salt + sha("sha1", once)))
+  }
+  const once = sha("sha256", password)
+  return bytes.xor(once, sha("sha256", sha("sha256", once) + salt))
+}
+
+export class MysqlConnection extends Connection {
+  sequence = 0
+  statements = new Map()
+  threadId = 0
+
+  constructor(config) { super(config) }
+
+  async receive() {
+    const parts = []
+    while (true) {
+      let head = this.sock.tryRead(4)
+      if (head == null) { head = await this.sock.read(4, this.timeLeft()) }
+      const length = uint(head, 0, 3)
+      const sequence = uint(head, 3, 1)
+      if (sequence != this.sequence) { throw new ProtocolError("packets arrived out of order") }
+      this.sequence = (sequence + 1) % 256
+      let body = this.sock.tryRead(length)
+      if (body == null) { body = await this.sock.read(length, this.timeLeft()) }
+      parts.push(body)
+      if (length < MAX_PACKET) { break }
+    }
+    return parts.length == 1 ? parts[0] : parts.join("")
+  }
+
+  async send(payload) {
+    const total = bytes.length(payload)
+    const out = []
+    let at = 0
+    while (true) {
+      const size = Math.min(MAX_PACKET, total - at)
+      out.push(le(size, 3))
+      out.push(byte(this.sequence))
+      out.push(total == size ? payload : bytes.slice(payload, at, at + size))
+      this.sequence = (this.sequence + 1) % 256
+      at += size
+      if (size < MAX_PACKET) { break }
+    }
+    await this.sock.write(out.join(""), this.timeLeft())
+  }
+
+  async command(payload) {
+    this.sequence = 0
+    await this.send(payload)
+  }
+
+  serverError(data) {
+    const r = new Reader(data)
+    r.int(1)
+    const errno = r.int(2)
+    let state = "HY000"
+    let text = r.rest()
+    if (text.startsWith("#")) {
+      state = text.slice(1, 6)
+      text = text.slice(6)
+    }
+    return mysqlError(errno, state, text)
+  }
+
+  // errors during the handshake mean there is no connection
+  handshakeError(data) {
+    const e = this.serverError(data)
+    if (e.errno == 1045 || e.errno == 1044 || e.errno == 1698) {
+      return new AuthenticationError(e.message, e.code)
+    }
+    return new ConnectionError(e.message, e.code)
+  }
+
+  async connect() {
+    const config = this.config
+    this.deadline = config.connectTimeout > 0 ? Date.now() + config.connectTimeout : 0
+    try {
+      this.sock = await open(config)
+      await this.handshake()
+    } catch (e) {
+      this.destroy()
+      throw translate(e)
+    }
+    return this
+  }
+
+  async handshake() {
+    const config = this.config
+    this.sequence = 0
+    const greeting = await this.receive()
+    const r = new Reader(greeting)
+    const version = r.int(1)
+    if (version == 0xff) { throw this.handshakeError(greeting) }
+    if (version != 10) { throw new ProtocolError("this does not look like a MariaDB or MySQL server") }
+    this.serverVersion = r.cstring()
+    if (this.serverVersion.startsWith("5.5.5-")) { this.serverVersion = this.serverVersion.slice(6) }  // MariaDB
+    this.threadId = r.int(4)
+    let salt = r.take(8)
+    r.take(1)
+    const low = r.int(2)
+    r.take(3)
+    const capabilities = low + r.int(2) * 0x10000
+    const saltLength = r.int(1)
+    r.take(10)
+    salt += r.take(Math.max(13, saltLength - 8))
+    salt = bytes.slice(salt, 0, 20)
+    let plugin = r.cstring()
+
+    const needed = CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH | CLIENT_DEPRECATE_EOF
+    if ((capabilities & needed) != needed) {
+      throw new ConnectionError("the server is too old (needs MariaDB 10.2 or MySQL 5.7)")
+    }
+    let flags = needed | CLIENT_LONG_PASSWORD | CLIENT_LONG_FLAG | CLIENT_TRANSACTIONS |
+      CLIENT_MULTI_RESULTS | CLIENT_PS_MULTI_RESULTS
+    if (config.database != "") { flags |= CLIENT_CONNECT_WITH_DB }
+
+    const hasTls = (capabilities & CLIENT_SSL) != 0
+    const wantTls = config.path == null && config.sslmode != "disable"
+    if (wantTls && !hasTls && config.sslmode != "prefer") {
+      throw new TlsError("the server does not support TLS")
+    }
+    const start = () => le(flags, 4) + le(MAX_PACKET, 4) + byte(45) + zeros(23)   // utf8mb4
+    if (wantTls && hasTls) {
+      flags |= CLIENT_SSL
+      await this.send(start())
+      await secure(this.sock, config, this.timeLeft())
+    }
+
+    if (!["mysql_native_password", "caching_sha2_password"].includes(plugin)) {
+      plugin = "mysql_native_password"
+    }
+    const proof = scramble(plugin, config.password, salt)
+    if (bytes.indexOf(config.user + config.database, NUL) >= 0) {
+      throw new ConfigError("user and database cannot contain a NUL byte")
+    }
+    let response = start() + config.user + NUL + byte(bytes.length(proof)) + proof
+    if (config.database != "") { response += config.database + NUL }
+    await this.send(response + plugin + NUL)
+    await this.authenticate(plugin, salt)
+  }
+
+  async authenticate(plugin, salt) {
+    const config = this.config
+    const safe = () => this.sock.isEncrypted() || config.path != null
+    while (true) {
+      const data = await this.receive()
+      const kind = uint(data, 0, 1)
+      if (kind == 0x00) { return }
+      if (kind == 0xff) { throw this.handshakeError(data) }
+      if (kind == 0xfe) {                                  // switch to another method
+        const r = new Reader(data)
+        r.int(1)
+        plugin = r.cstring()
+        let extra = r.rest()
+        if (plugin == "mysql_clear_password") {
+          if (!trusted(config)) {
+            throw new AuthenticationError(CLEARTEXT_REFUSED)
+          }
+          await this.send(config.password + NUL)
+          continue
+        }
+        if (plugin != "mysql_native_password" && plugin != "caching_sha2_password") {
+          throw new AuthenticationError(`unsupported authentication plugin '${plugin}'`)
+        }
+        salt = bytes.slice(extra, 0, Math.min(20, bytes.length(extra)))
+        await this.send(scramble(plugin, config.password, salt))
+        continue
+      }
+      if (kind == 0x01 && plugin == "caching_sha2_password") {
+        const step = uint(data, 1, 1)
+        if (step == 3) { continue }                        // cached: OK follows
+        if (step != 4) { throw new ProtocolError("unexpected authentication data") }
+        if (safe()) {
+          await this.send(config.password + NUL)
+          continue
+        }
+        if (!config.allowPublicKeyRetrieval) {
+          throw new AuthenticationError("caching_sha2_password needs TLS for this login " +
+            "(or set allowPublicKeyRetrieval, which trusts the network)")
+        }
+        await this.send(byte(2))
+        const reply = await this.receive()
+        if (uint(reply, 0, 1) != 1) { throw new AuthenticationError("the server sent no public key") }
+        const secret = config.password + NUL
+        const n = bytes.length(secret)
+        const mask = salt.repeat(Math.floor(n / bytes.length(salt)) + 1)
+        await this.send(crypto.publicEncrypt(bytes.slice(reply, 1),
+          bytes.xor(secret, bytes.slice(mask, 0, n))))
+        continue
+      }
+      throw new ProtocolError("unexpected packet during authentication")
+    }
+  }
+
+  async column() {
+    const r = new Reader(await this.receive())
+    for (let i = 0; i < 4; i++) { r.string() }            // catalog, schema, tables
+    const name = r.string()
+    r.string()
+    r.length()
+    r.take(2)                                              // character set
+    r.take(4)
+    const type = r.int(1)
+    const unsigned = (r.int(2) & 0x20) != 0
+    return { name, type, unsigned, decimals: r.int(1) }
+  }
+
+  okStatus(data) {
+    const r = new Reader(data)
+    r.int(1)
+    const affected = r.length()
+    const insertId = r.length()
+    const status = r.int(2)
+    const warnings = r.int(2)
+    this.inTransaction = (status & STATUS_IN_TRANSACTION) != 0
+    return { affected, insertId, status, warnings }
+  }
+
+  // Read every result set of one command and return the last.
+  async results(binary, options, command) {
+    const asArray = options.rowMode == "array"
+    let rows = null             // the last result set that had columns
+    while (true) {
+      const result = makeResult(command)
+      let data = await this.receive()
+      const kind = uint(data, 0, 1)
+      if (kind == 0xff) { throw this.serverError(data) }
+      let status = 0
+      if (kind == 0x00) {
+        const ok = this.okStatus(data)
+        result.rowCount = ok.affected
+        result.insertId = ok.insertId == 0 ? null : ok.insertId
+        result.warnings = ok.warnings
+        status = ok.status
+      } else {
+        if (kind == 0xfb) { throw new ProtocolError("the server asked to read a local file") }
+        const count = new Reader(data).length()
+        for (let i = 0; i < count; i++) { result.fields.push(await this.column()) }
+        while (true) {
+          data = await this.receive()
+          const first = uint(data, 0, 1)
+          if (first == 0xff) { throw this.serverError(data) }
+          if (first == 0xfe && bytes.length(data) < MAX_PACKET) { break }
+          result.rows.push(makeRow(result.fields,
+            binary ? this.binaryRow(data, result.fields) : this.textRow(data, result.fields), asArray))
+        }
+        const ok = this.okStatus(data)
+        result.rowCount = result.rows.length
+        result.warnings = ok.warnings
+        status = ok.status
+      }
+      if (result.fields.length > 0) { rows = result }
+      if ((status & STATUS_MORE_RESULTS) == 0) {
+        return command == "CALL" && rows != null ? rows : result
+      }
+    }
+  }
+
+  textRow(data, fields) {
+    const r = new Reader(data)
+    const values = []
+    for (const field of fields) {
+      const text = r.string()
+      values.push(text == null ? null : decodeText(field, text))
+    }
+    return values
+  }
+
+  binaryRow(data, fields) {
+    const r = new Reader(data)
+    r.int(1)
+    const nulls = r.take(Math.floor((fields.length + 9) / 8))
+    const values = []
+    for (let i = 0; i < fields.length; i++) {
+      const bit = i + 2
+      if ((uint(nulls, Math.floor(bit / 8), 1) & (1 << (bit % 8))) != 0) { values.push(null) }
+      else { values.push(readBinary(r, fields[i])) }
+    }
+    return values
+  }
+
+  // Prepare once per SQL text; keep the 100 most recently used.
+  async prepare(sql) {
+    const cached = this.statements.get(sql)
+    if (cached != null) {
+      this.statements.remove(sql)
+      this.statements.set(sql, cached)
+      return cached
+    }
+    await this.command(byte(0x16) + sql)
+    const data = await this.receive()
+    if (uint(data, 0, 1) == 0xff) { throw this.serverError(data) }
+    const statement = { id: uint(data, 1, 4), columns: uint(data, 5, 2), params: uint(data, 7, 2) }
+    // parameter and column definitions; execute sends the columns again
+    for (let i = 0; i < statement.params + statement.columns; i++) { await this.receive() }
+    this.statements.set(sql, statement)
+    if (this.statements.size > 100) {
+      const oldest = this.statements.keys()[0]
+      await this.command(byte(0x19) + le(this.statements.get(oldest).id, 4))   // no reply
+      this.statements.remove(oldest)
+    }
+    return statement
+  }
+
+  async run(sql, params, options) {
+    const name = sql.trim().split(" ")[0].toUpperCase()
+    if (params.length == 0) {
+      await this.command(byte(0x03) + sql)
+      return await this.results(false, options, name)
+    }
+    // encode first: a bad value must not leave anything half sent
+    const encoded = params.map((v) => parameter(v))
+    const statement = await this.prepare(sql)
+    if (statement.params != params.length) {
+      throw new ConfigError(`the statement has ${statement.params} placeholders but got ${params.length} values`)
+    }
+    const nulls = []
+    for (let i = 0; i < Math.floor((params.length + 7) / 8); i++) { nulls.push(0) }
+    for (let i = 0; i < params.length; i++) {
+      if (params[i] == null) { nulls[Math.floor(i / 8)] |= 1 << (i % 8) }
+    }
+    await this.command([
+      byte(0x17), le(statement.id, 4), byte(0), le(1, 4),
+      bytes.fromArray(nulls), byte(1),
+      encoded.map((e) => byte(e[0]) + byte(0)).join(""),
+      encoded.map((e) => e[1]).join(""),
+    ].join(""))
+    return await this.results(true, options, name)
+  }
+
+  async multiStatements(on) {
+    await this.command(byte(0x1b) + le(on ? 0 : 1, 2))
+    const data = await this.receive()
+    if (uint(data, 0, 1) == 0xff) { throw this.serverError(data) }
+  }
+
+  async runScript(sql) {
+    const name = sql.trim().split(" ")[0].toUpperCase()
+    await this.multiStatements(true)
+    let result = null
+    try {
+      await this.command(byte(0x03) + sql)
+      result = await this.results(false, {}, name)
+    } catch (e) {
+      // only a server error leaves the connection able to switch the option off
+      if (e instanceof QueryError) { await this.multiStatements(false) }
+      throw e
+    }
+    await this.multiStatements(false)
+    return result
+  }
+
+  async runPing() {
+    await this.command(byte(0x0e))
+    const data = await this.receive()
+    if (uint(data, 0, 1) != 0) { throw new ProtocolError("ping failed") }
+  }
+
+  beginStatements(options) {
+    const levels = ["read uncommitted", "read committed", "repeatable read", "serializable"]
+    const out = []
+    if (options.isolation != null) {
+      if (!levels.includes(options.isolation)) { throw new ConfigError("unknown isolation level") }
+      out.push(`SET TRANSACTION ISOLATION LEVEL ${options.isolation.toUpperCase()}`)
+    }
+    out.push((options.readOnly ?? false) ? "START TRANSACTION READ ONLY" : "START TRANSACTION")
+    return out
+  }
+
+  async goodbye() {
+    if (!this.closed) {
+      this.deadline = Date.now() + 1000
+      await this.command(byte(0x01))
+    }
+  }
+
+  escapeIdentifier(name) {
+    if (typeof name != "string" || name == "" || bytes.indexOf(name, NUL) >= 0) {
+      throw new ConfigError("invalid identifier")
+    }
+    return `\`${name.replaceAll("`", "``")}\``
+  }
+}

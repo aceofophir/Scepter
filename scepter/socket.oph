@@ -1,0 +1,48 @@
+// Opening the transport and switching it to TLS.
+import net from "net"
+import { ConfigError, ConnectionError, TimeoutError, TlsError } from "./errors"
+
+export async function open(config) {
+  const where = config.path != null
+    ? { path: config.path, timeout: config.connectTimeout }
+    : { host: config.host, port: config.port, timeout: config.connectTimeout }
+  try {
+    return await net.connect(where)
+  } catch (e) {
+    if (!(e instanceof IOError)) { throw new ConfigError(e.message) }   // bad port or path
+    if (e.code == "ETIMEDOUT") { throw new TimeoutError("timed out connecting to the database", e) }
+    throw new ConnectionError(e.message, e.code, e)
+  }
+}
+
+export async function secure(sock, config, timeout) {
+  let verify = "none"
+  if (config.sslmode == "verify-full") { verify = "full" }
+  else if (config.sslmode == "verify-ca" || (config.sslmode == "require" && config.ca != null)) {
+    verify = "ca"
+  }
+  const options = { verify, timeout, servername: config.host }
+  if (config.ca != null) { options.ca = config.ca }
+  if (config.cert != null) {
+    options.cert = config.cert
+    options.key = config.key ?? config.cert
+  }
+  try {
+    await sock.startTls(options)
+  } catch (e) {
+    if (e instanceof IOError && e.code == "ETIMEDOUT") {
+      throw new TimeoutError("timed out during the TLS handshake", e)
+    }
+    throw new TlsError(e.message, e)
+  }
+}
+
+export const CLEARTEXT_REFUSED = "the server asked for the plain password; refusing without " +
+  "a verified TLS certificate (use sslmode=verify-full, or allowCleartext)"
+
+// May the password itself be sent? Only when we know who is listening, or were told to.
+export function trusted(config) {
+  if (config.path != null || config.allowCleartext) { return true }
+  if (config.sslmode == "verify-full" || config.sslmode == "verify-ca") { return true }
+  return config.sslmode == "require" && config.ca != null
+}

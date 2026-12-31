@@ -1,0 +1,358 @@
+// Integration tests against real servers. Set any of these to run that section:
+//   PG_URL, MARIADB_URL, MYSQL_URL    (a user that may create tables)
+// Optional: TLS_CA, TLS_OTHER_CA (CA of the server and an unrelated one),
+//           PG_MD5_URL, PG_CLEAR_URL, PG_TLSONLY_URL, MYSQL_NATIVE_URL, EMPTY_URLS
+import assert from "assert"
+import bytes from "bytes"
+import {
+  connect, createPool, blob, ScepterError, ConfigError, ConnectionError, AuthenticationError,
+  TlsError, TimeoutError, PoolError, TransactionError, QueryError, UniqueViolationError,
+  ForeignKeyViolationError, NotNullViolationError, CheckViolationError, QuerySyntaxError,
+  UndefinedObjectError, DeadlockError,
+} from "../scepter/scepter"
+
+let checks = 0
+async function rejects(promise, kind, label = "") {
+  try {
+    await promise
+  } catch (e) {
+    assert.ok(e instanceof kind, `${label} wrong error: ${e.name}: ${e.message}`)
+    checks++
+    return e
+  }
+  assert.ok(false, `${label} expected ${kind.name}`)
+}
+function same(actual, expected, label = "") {
+  assert.deepEqual(actual, expected, `${label}: got ${JSON.stringify(actual)}`)
+  checks++
+}
+
+const env = process.env
+
+async function common(url, pg) {
+  const ph = (n) => pg ? `$${n}` : "?"
+  const db = await connect(url)
+  await db.exec("DROP TABLE IF EXISTS child; DROP TABLE IF EXISTS t")
+  const id = pg ? "serial PRIMARY KEY" : "int AUTO_INCREMENT PRIMARY KEY"
+  await db.exec(`CREATE TABLE t (id ${id}, name varchar(100) NOT NULL UNIQUE, n bigint,
+    price decimal(10,2), ratio double precision, data ${pg ? "bytea" : "longblob"},
+    note text, at ${pg ? "timestamp" : "datetime(6)"}, CHECK (n IS NULL OR n <> 13))`)
+  await db.exec(`CREATE TABLE child (t_id int NOT NULL, FOREIGN KEY (t_id) REFERENCES t(id))`)
+
+  // every byte value, and text that would break naive quoting
+  const all = bytes.fromArray(Array.range(256))
+  const nasty = `O'Reilly \\ "x"; DROP TABLE t; -- héllo ✓ 🎉`
+  const insert = `INSERT INTO t (name, n, price, ratio, data, note, at) VALUES
+    (${ph(1)}, ${ph(2)}, ${ph(3)}, ${ph(4)}, ${ph(5)}, ${ph(6)}, ${ph(7)})`
+  const made = await db.query(insert,
+    [nasty, "9223372036854775807", "12.30", 0.1, blob(all), null, "2026-12-30 19:47:05.250000"])
+  same(made.rowCount, 1, "insert count")
+  if (!pg) { same(made.insertId, 1, "insert id") }
+
+  const select = `SELECT name, n, price, ratio, data, note, at FROM t WHERE name = ${ph(1)}`
+  for (const [label, result] of [["prepared", await db.query(select, [nasty])],
+      ["text", await db.query("SELECT name, n, price, ratio, data, note, at FROM t")]]) {
+    const row = result.rows[0]
+    same(row.name, nasty, `${label} name`)
+    same(row.n, "9223372036854775807", `${label} bigint`)
+    same(row.price, "12.30", `${label} decimal`)
+    same(row.ratio, 0.1, `${label} double`)
+    same(bytes.length(row.data), 256, `${label} blob length`)
+    assert.ok(row.data == all, `${label}: blob bytes differ`)
+    same(row.note, null, `${label} null`)
+    assert.ok(row.at.startsWith("2026-12-30 19:47:05.25"), `${label}: ${row.at}`)
+  }
+  same((await db.query("SELECT 1 AS a, 2 AS a", [], { rowMode: "array" })).rows, [[1, 2]], "array rows")
+  same((await db.query(`SELECT id FROM t WHERE id = ${ph(1)}`, [-5])).rows, [], "no rows")
+  const ints = `SELECT ${pg ? "$1::bigint" : "?"} AS a, ${pg ? "$2::int" : "?"} AS b`
+  same((await db.query(ints, [-9007199254740991, -7])).rows,
+    [{ a: -9007199254740991, b: -7 }], "negative numbers")
+
+  // large values cross many reads, and for MariaDB and MySQL more than one packet
+  const big = "é0123456789".repeat(100_000)
+  const echo = pg ? "SELECT $1::text AS v" : "SELECT ? AS v"
+  assert.ok((await db.query(echo, [big])).rows[0].v == big, "1.2 MB round trip")
+  if (!pg) {
+    const huge = "x".repeat(17_000_000)
+    const back = (await db.query("SELECT ? AS v", [huge])).rows[0].v
+    same(bytes.length(back), 17_000_000, "multi-packet parameter and result")
+  }
+
+  // errors keep the connection usable
+  const dup = await rejects(db.query(insert, [nasty, 1, 1, 1, blob(""), "", null]), UniqueViolationError)
+  assert.ok(dup.code != null && dup.sql.startsWith("INSERT"), "error has code and sql")
+  assert.ok(dup instanceof QueryError && dup instanceof ScepterError && !dup.retryable, "hierarchy")
+  await rejects(db.query(insert, [null, 1, 1, 1, blob(""), "", null]), NotNullViolationError)
+  await rejects(db.query(insert, ["x", 13, 1, 1, blob(""), "", null]), CheckViolationError)
+  await rejects(db.query(`INSERT INTO child VALUES (${ph(1)})`, [999]), ForeignKeyViolationError)
+  await rejects(db.query("SELEC 1"), QuerySyntaxError)
+  await rejects(db.query("SELECT * FROM nope"), UndefinedObjectError)
+  await rejects(db.exec("SELECT 1; SELECT * FROM nope; SELECT 2"), UndefinedObjectError)
+  await rejects(db.query(`SELECT ${ph(1)}`, [1, 2]), ScepterError, "parameter count")
+  await rejects(db.query(""), ConfigError)
+  if (!pg) { await rejects(db.query("SELECT 1; SELECT 2"), QuerySyntaxError, "no multi statements") }
+  same((await db.query("SELECT 1 AS ok")).rows, [{ ok: 1 }], "still usable after errors")
+  same(await db.ping(), true, "ping")
+
+  // transactions
+  const count = async () => (await db.query("SELECT count(*) AS c FROM t")).rows[0].c
+  const add = (q, name) => q.query(`INSERT INTO t (name) VALUES (${ph(1)})`, [name])
+  same(await db.transaction(async (tx) => { await add(tx, "a"); return "value" }), "value", "commit")
+  same(await count(), 2, "committed")
+  await rejects(db.transaction(async (tx) => {
+    await add(tx, "b")
+    throw new RangeError("boom")
+  }), RangeError)
+  same(await count(), 2, "rolled back")
+  await db.transaction(async (tx) => {
+    await add(tx, "c")
+    await rejects(tx.transaction(async (inner) => {
+      await add(inner, "d")
+      await add(inner, "a")
+    }), UniqueViolationError)
+    await tx.transaction((inner) => add(inner, "e"))
+  })
+  same(await count(), 4, "savepoints")
+  let escaped = null
+  await db.transaction((tx) => { escaped = tx })
+  await rejects(escaped.query("SELECT 1"), TransactionError)
+  await db.transaction((tx) => tx.query("SELECT 1"), { isolation: "serializable", readOnly: true })
+  await rejects(db.transaction((tx) => add(tx, "ro"), { readOnly: true }), QueryError, "read only")
+
+  // concurrent calls on one connection are queued, not interleaved
+  const many = await Promise.all(Array.range(50).map((i) => db.query(echo, [`v${i}`])))
+  same(many.map((r) => r.rows[0].v), Array.range(50).map((i) => `v${i}`), "queued")
+
+  await db.close()
+  await db.close()
+  await rejects(db.query("SELECT 1"), ConnectionError, "closed")
+
+  // a failing or throwing sibling must not cost the connection
+  const tx1 = await connect(url)
+  await rejects(tx1.transaction((tx) => Promise.all([
+    tx.query(echo, ["a"]), tx.query("SELECT * FROM nope"), tx.query(echo, ["b"])])), UndefinedObjectError)
+  same((await tx1.query("SELECT 1 AS ok")).rows[0].ok, 1, "usable after a failed Promise.all")
+  let sibling = null
+  await rejects(tx1.transaction(async (tx) => {
+    sibling = tx.query(pg ? "SELECT pg_sleep(0.2)" : "SELECT sleep(0.2)")
+    await sleep(20)
+    throw new RangeError("callback failed")
+  }), RangeError)
+  await sibling
+  same((await tx1.query("SELECT 1 AS ok")).rows[0].ok, 1, "usable after rollback with a query running")
+  await tx1.close()
+
+  // closing a pool while a connection attempt is failing
+  const unreachable = createPool(url, { port: 1 })
+  const attempt = unreachable.query("SELECT 1")
+  const shut = unreachable.close()
+  await rejects(attempt, ConnectionError)
+  await shut
+
+  // exec keeps the real error when a timeout closes the connection
+  const late = await connect(url, { queryTimeout: 200 })
+  await rejects(late.exec(pg ? "SELECT pg_sleep(2)" : "SELECT sleep(2)"), TimeoutError, "exec timeout")
+  await rejects(connect({ driver: pg ? "postgres" : "mysql", path: "" }), ConfigError, "empty socket path")
+
+  // timeouts drop the connection, since a reply may still be on its way
+  const slow = pg ? "SELECT pg_sleep(3)" : "SELECT sleep(3)"
+  const timed = await connect(url, { queryTimeout: 300 })
+  const started = Date.now()
+  await rejects(timed.query(slow), TimeoutError)
+  assert.ok(Date.now() - started < 2000, "timeout fired late")
+  await rejects(timed.query("SELECT 1"), ConnectionError)
+
+  // the event loop keeps running while the database works
+  const pool = createPool(url, { max: 4 })
+  let ticks = 0
+  const timer = setInterval(() => { ticks++ }, 20)
+  const nap = pg ? "SELECT pg_sleep(0.3)" : "SELECT sleep(0.3)"
+  const before = Date.now()
+  await Promise.all(Array.range(8).map(() => pool.query(nap)))
+  const took = Date.now() - before
+  clearInterval(timer)
+  assert.ok(took >= 550 && took < 1500, `8 x 0.3s on 4 connections took ${took}ms`)
+  assert.ok(ticks > 15, `timers were starved: ${ticks}`)
+  same(pool.stats().size, 4, "pool size")
+
+  // a connection killed while idle is replaced
+  const who = pg ? "SELECT pg_backend_pid() AS id" : "SELECT connection_id() AS id"
+  const single = createPool(url, { max: 1 })
+  const first = (await single.query(who)).rows[0].id
+  await pool.query(pg ? "SELECT pg_terminate_backend($1)" : `KILL ${first}`, pg ? [first] : [])
+  await sleep(200)
+  assert.ok((await single.query(who)).rows[0].id != first, "dead connection reused")
+
+  // a connection killed while busy gives a ConnectionError or a server error
+  await single.withConnection(async (c) => {
+    const id2 = (await c.query(who)).rows[0].id
+    const running = c.query(slow)
+    await sleep(200)
+    await pool.query(pg ? "SELECT pg_terminate_backend($1)" : `KILL ${id2}`, pg ? [id2] : [])
+    await rejects(running, ScepterError, "killed while busy")
+  })
+  same((await single.query("SELECT 1 AS ok")).rows[0].ok, 1, "pool recovered")
+
+  // an open transaction is never handed to the next borrower
+  await single.withConnection((c) => c.query(pg ? "BEGIN" : "START TRANSACTION"))
+  same(single.stats().size, 0, "dirty connection discarded")
+
+  // exhaustion and shutdown
+  const tight = createPool(url, { max: 1, acquireTimeout: 200 })
+  const holding = tight.query(nap.replace("0.3", "1"))
+  await sleep(50)
+  await rejects(tight.query("SELECT 1"), PoolError)
+  const closing = tight.close()
+  await rejects(tight.query("SELECT 1"), PoolError)
+  await holding
+  await closing
+  same(tight.stats().size, 0, "closed pool")
+
+  // deadlock between two transactions
+  const x = await connect(url)
+  const y = await connect(url)
+  const lock = (tx, name) => tx.query(`UPDATE t SET n = 1 WHERE name = ${ph(1)}`, [name])
+  let ready = 0
+  const cross = (conn, one, two) => conn.transaction(async (tx) => {
+    await lock(tx, one)
+    ready++
+    while (ready < 2) { await sleep(10) }
+    await lock(tx, two)
+  })
+  const outcome = await Promise.allSettled([cross(x, "a", "c"), cross(y, "c", "a")])
+  const failed = outcome.filter((o) => o.status == "rejected")
+  same(failed.length, 1, "one victim")
+  assert.ok(failed[0].reason instanceof DeadlockError, `${failed[0].reason}`)
+  assert.ok(failed[0].reason.retryable, "retryable")
+
+  // swallowing a failure inside a transaction must not look like a commit
+  if (pg) {
+    await rejects(x.transaction(async (tx) => {
+      try { await add(tx, "a") } catch (e) {}
+    }), TransactionError, "aborted commit")
+  }
+  await x.close()
+  await y.close()
+
+  // bad credentials, host, database, options
+  const wrong = url.replace("p%40ss%20w%3Ard%2F%C3%A9", "wrong-password")
+  const denied = await rejects(connect(wrong), AuthenticationError)
+  assert.ok(!denied.message.includes("wrong-password"), "password leaked")
+  await rejects(connect(url.replace("/scepter", "/no_such_db")), ConnectionError)
+  await rejects(connect(url, { port: 1 }), ConnectionError)
+  await rejects(connect(url, { host: "no.such.host.invalid" }), ConnectionError)
+  await rejects(connect(url, { sslmode: "sometimes" }), ConfigError)
+  await rejects(connect(url, { pasword: "typo" }), ConfigError)
+
+  // TLS
+  const plain = await connect(url, { sslmode: "disable", allowPublicKeyRetrieval: true })
+  same(plain.sock.isEncrypted(), false, "plain")
+  await plain.close()
+  if (env.TLS_CA != null) {
+    for (const sslmode of ["require", "verify-ca", "verify-full"]) {
+      const c = await connect(url, { sslmode, ca: env.TLS_CA })
+      same(c.sock.isEncrypted(), true, sslmode)
+      await c.close()
+    }
+    await rejects(connect(url, { sslmode: "verify-full", ca: env.TLS_OTHER_CA }), TlsError)
+    await rejects(connect(url, { sslmode: "verify-full" }), TlsError, "unknown CA")
+    const byName = await connect(url, { sslmode: "verify-full", ca: env.TLS_CA, host: "localhost" })
+    await byName.close()
+  }
+
+  const last = await connect(url)
+  await last.exec("DROP TABLE child; DROP TABLE t")
+  await last.close()
+  await pool.close()
+  await single.close()
+}
+
+async function postgresOnly(url) {
+  const db = await connect(url)
+  const row = (await db.query(`SELECT true AS b, $1::int[] AS ints, $2::text[] AS texts,
+    $3::jsonb AS doc, 'NaN'::float8 AS nan, 12::int2 AS small, $4::uuid AS u`,
+    [[[1, 2], [3, null]], ['a,b', 'c"d', 'e\\f', "NULL", null, ""], { k: [1, "é"] },
+     "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"])).rows[0]
+  same(row.b, true)
+  same(row.ints, [[1, 2], [3, null]], "int array")
+  same(row.texts, ['a,b', 'c"d', 'e\\f', "NULL", null, ""], "text array")
+  same(row.doc, { k: [1, "é"] }, "jsonb")
+  same([row.nan, row.small, row.u], ["NaN", 12, "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"])
+  await rejects(db.query("COPY (SELECT 1) TO STDOUT"), ConfigError)
+  await db.close()
+  const again = await connect(url)
+  await rejects(again.query("COPY pg_temp.x FROM STDIN"), QueryError)
+  await again.exec("CREATE TEMP TABLE c (a int)")
+  await rejects(again.query("COPY c FROM STDIN"), QueryError, "copy in")
+  same((await again.query("SELECT 11 AS v")).rows[0].v, 11, "in step after COPY in query")
+  await rejects(again.exec("COPY c FROM STDIN"), QueryError, "copy in through exec")
+  for (const i of [1, 2, 3]) {
+    same((await again.query("SELECT $1::int AS v", [i])).rows[0].v, i, "in step after COPY in exec")
+  }
+  await again.transaction(async (tx) => {
+    await rejects(tx.transaction((inner) =>
+      inner.query("DO $$ BEGIN RAISE EXCEPTION USING ERRCODE = '40P01'; END $$")), DeadlockError)
+    same((await tx.query("SELECT 1 AS ok")).rows[0].ok, 1, "savepoint deadlock leaves the outer one")
+  })
+  same((await again.query("SELECT 1 AS ok")).rows[0].ok, 1, "usable after COPY")
+  same(again.escapeIdentifier('a"b'), '"a""b"')
+  await again.close()
+
+  for (const [name, option] of [["PG_MD5_URL", {}], ["PG_TLSONLY_URL", {}], ["PG_CLEAR_URL", { sslmode: "verify-full", ca: env.TLS_CA }]]) {
+    if (env[name] != null) {
+      const c = await connect(env[name], option)
+      same((await c.query("SELECT 1 AS ok")).rows[0].ok, 1, name)
+      await c.close()
+    }
+  }
+  if (env.PG_CLEAR_URL != null) {
+    await rejects(connect(env.PG_CLEAR_URL, { sslmode: "prefer" }), AuthenticationError, "unverified TLS")
+    await rejects(connect(env.PG_CLEAR_URL, { sslmode: "disable" }), AuthenticationError, "clear text")
+  }
+}
+
+async function mysqlOnly(url) {
+  const db = await connect(url)
+  const sql = `SELECT CAST(? AS SIGNED) AS s, CAST('18446744073709551615' AS UNSIGNED) AS u,
+    CAST('-838:59:59' AS TIME) AS t, DATE('2026-01-02') AS d, ? AS flag, CAST(1.5 AS FLOAT) AS f`
+  if (!db.serverVersion.includes("MariaDB") || true) {
+    const row = (await db.query(sql.replace("CAST(1.5 AS FLOAT)", "1.5e0"), [-3, true])).rows[0]
+    same([row.s, row.u, row.t, row.d, row.flag, row.f],
+      [-3, "18446744073709551615", "-838:59:59", "2026-01-02", 1, 1.5], "binary types")
+  }
+  // more than the statement cache holds
+  for (let i = 0; i < 130; i++) { await db.query(`SELECT ? + ${i} AS v`, [1]) }
+  same((await db.query("SELECT ? + 0 AS v", [5])).rows[0].v, 5, "evicted statement")
+  same(db.statements.size, 100, "cache bound")
+  await db.exec("DROP PROCEDURE IF EXISTS two; CREATE PROCEDURE two() BEGIN SELECT 1 AS a; SELECT 2 AS b; END")
+  same((await db.query("CALL two()")).rows, [{ b: 2 }], "CALL returns rows")
+  same((await db.query("CALL two()", [])).rows, [{ b: 2 }], "CALL again")
+  same((await db.exec("CALL two()")).rows, [{ b: 2 }], "CALL through exec")
+  await db.exec("CREATE TEMPORARY TABLE fl (v float); INSERT INTO fl VALUES (1.1)")
+  same((await db.query("SELECT v FROM fl")).rows[0].v, 1.1, "float text")
+  same((await db.query("SELECT v FROM fl WHERE ? = 1", [1])).rows[0].v, 1.1, "float prepared")
+  same((await db.query("SELECT 1 AS ok")).rows[0].ok, 1, "after multiple result sets")
+  await db.exec("DROP PROCEDURE two")
+  same(db.escapeIdentifier("a`b"), "`a``b`")
+  await db.close()
+}
+
+for (const [name, pg] of [["PG_URL", true], ["MARIADB_URL", false], ["MYSQL_URL", false]]) {
+  const url = env[name]
+  if (url == null) {
+    console.log(`skipped: ${name} is not set`)
+    continue
+  }
+  const before = checks
+  await common(url, pg)
+  if (pg) { await postgresOnly(url) } else { await mysqlOnly(url) }
+  console.log(`${name}: ${checks - before} checks passed`)
+}
+for (const name of ["MYSQL_NATIVE_URL", "EMPTY_URL"]) {
+  if (env[name] != null) {
+    const c = await connect(env[name])
+    same((await c.query("SELECT 1 AS ok")).rows[0].ok, 1, name)
+    await c.close()
+    console.log(`${name}: ok`)
+  }
+}

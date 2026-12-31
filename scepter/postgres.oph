@@ -1,0 +1,372 @@
+// PostgreSQL frontend/backend protocol 3.0.
+import bytes from "bytes"
+import crypto from "crypto"
+import { Connection, translate } from "./connection"
+import { open, secure, trusted, CLEARTEXT_REFUSED } from "./socket"
+import { NUL, Blob, integer, float, parseJson, makeResult, makeRow } from "./types"
+import {
+  ConfigError, ConnectionError, AuthenticationError, TlsError, ProtocolError, postgresError,
+} from "./errors"
+
+const int16 = (n) => bytes.packInt(n, 2, false)
+const int32 = (n) => bytes.packInt(n, 4, false)
+const read16 = (d, at) => bytes.readInt(d, at, 2, false, false)
+const read32 = (d, at) => bytes.readInt(d, at, 4, true, false)
+
+function message(type, body) {
+  return type + int32(bytes.length(body) + 4) + body
+}
+
+function cstring(text) {
+  if (bytes.indexOf(text, NUL) >= 0) { throw new ConfigError("SQL and names cannot contain a NUL byte") }
+  return text + NUL
+}
+
+// ErrorResponse and NoticeResponse: a list of (code byte, C string)
+const errorFields = {
+  "S": "severity", "C": "code", "M": "message", "D": "detail", "H": "hint", "P": "position",
+  "s": "schema", "t": "table", "c": "column", "n": "constraint",
+}
+function parseError(body) {
+  const out = {}
+  for (const item of body.split(NUL)) {
+    if (item == "") { continue }
+    const key = errorFields[bytes.slice(item, 0, 1)]
+    if (key != null) { out[key] = bytes.slice(item, 1) }
+  }
+  return out
+}
+
+// ---- values -------------------------------------------------------------------
+const arrayTypes = {
+  "1000": 16, "1005": 21, "1007": 23, "1016": 20, "1009": 25, "1015": 1043, "1021": 700,
+  "1022": 701, "1231": 1700, "2951": 2950, "1115": 1114, "1182": 1082, "1185": 1184,
+}
+
+// {a,"b c",NULL,{1,2}}
+function parseArray(text, element) {
+  const chars = []
+  for (const c of text) { chars.push(c) }
+  let at = 0
+  while (at < chars.length && chars[at] != "{") { at++ }      // skip "[0:1]=" bounds
+  const list = () => {
+    at++
+    const out = []
+    while (at < chars.length && chars[at] != "}") {
+      if (chars[at] == ",") { at++ }
+      else if (chars[at] == "{") { out.push(list()) }
+      else {
+        const quoted = chars[at] == '"'
+        const piece = []
+        if (quoted) {
+          at++
+          while (at < chars.length && chars[at] != '"') {
+            if (chars[at] == "\\") { at++ }
+            piece.push(chars[at])
+            at++
+          }
+          at++
+        } else {
+          while (at < chars.length && chars[at] != "," && chars[at] != "}") {
+            piece.push(chars[at])
+            at++
+          }
+        }
+        const item = piece.join("")
+        out.push(!quoted && item == "NULL" ? null : decode(element, item))
+      }
+    }
+    at++
+    return out
+  }
+  return list()
+}
+
+export function decode(oid, text) {
+  switch (oid) {
+    case 16: return text == "t"
+    case 20, 21, 23, 26: return integer(text)
+    case 700, 701: return float(text)
+    case 114, 3802: return parseJson(text)
+    case 17: return text.startsWith("\\x") ? bytes.fromHex(text.slice(2)) : text
+    default: {
+      const element = arrayTypes[`${oid}`]
+      return element == null ? text : parseArray(text, element)
+    }
+  }
+}
+
+function arrayLiteral(values) {
+  const items = values.map((v) => {
+    if (v == null) { return "NULL" }
+    if (Array.isArray(v)) { return arrayLiteral(v) }
+    const text = encode(v).replaceAll("\\", "\\\\").replaceAll('"', '\\"')
+    return `"${text}"`
+  })
+  return `{${items.join(",")}}`
+}
+
+// Parameters travel in text form; the server works out their types.
+function encode(value) {
+  if (typeof value == "string") { return value }
+  if (typeof value == "number" || typeof value == "boolean") { return `${value}` }
+  if (value instanceof Blob) { return "\\x" + bytes.toHex(value.data) }
+  if (Array.isArray(value)) { return arrayLiteral(value) }
+  if (typeof value == "object") { return JSON.stringify(value) }
+  throw new ConfigError(`cannot send a ${typeof value} as a parameter`)
+}
+
+export class PostgresConnection extends Connection {
+  parameters = {}
+  processId = 0
+
+  constructor(config) { super(config) }
+
+  // Read one message. Buffered data is taken without an await, which keeps big results fast.
+  async receive() {
+    let head = this.sock.tryRead(5)
+    if (head == null) { head = await this.sock.read(5, this.timeLeft()) }
+    const length = read32(head, 1) - 4
+    if (length < 0) { throw new ProtocolError("invalid message length from the server") }
+    let body = this.sock.tryRead(length)
+    if (body == null) { body = await this.sock.read(length, this.timeLeft()) }
+    return { type: bytes.slice(head, 0, 1), body }
+  }
+
+  async send(data) {
+    await this.sock.write(data, this.timeLeft())
+  }
+
+  async connect() {
+    const config = this.config
+    this.deadline = config.connectTimeout > 0 ? Date.now() + config.connectTimeout : 0
+    try {
+      this.sock = await open(config)
+      if (config.path == null && config.sslmode != "disable") {
+        await this.send(int32(8) + int32(80877103))
+        const answer = await this.sock.read(1, this.timeLeft())
+        if (answer == "S") { await secure(this.sock, config, this.timeLeft()) }
+        else if (answer != "N") { throw new ProtocolError("this does not look like a PostgreSQL server") }
+        else if (config.sslmode != "prefer") { throw new TlsError("the server does not support TLS") }
+      }
+      const pairs = [
+        "user", config.user, "database", config.database,
+        "application_name", config.applicationName, "client_encoding", "UTF8",
+        "DateStyle", "ISO, MDY",
+      ]
+      const body = int32(196608) + pairs.map((p) => cstring(p)).join("") + NUL
+      await this.send(int32(bytes.length(body) + 4) + body)
+      await this.authenticate()
+    } catch (e) {
+      this.destroy()
+      throw translate(e)
+    }
+    return this
+  }
+
+  async authenticate() {
+    let scram = null
+    let verified = false
+    while (true) {
+      const m = await this.receive()
+      if (m.type == "E") {
+        const f = parseError(m.body)
+        if ((f.code ?? "").startsWith("28")) { throw new AuthenticationError(f.message, f.code) }
+        throw new ConnectionError(f.message, f.code)
+      }
+      if (m.type == "R") {
+        const method = read32(m.body, 0)
+        if (method == 0) {
+          if (scram != null && !verified) {
+            throw new AuthenticationError("the server did not prove that it knows the password")
+          }
+          continue
+        }
+        if (this.config.password == "") { throw new AuthenticationError("the server requires a password") }
+        if (method == 3) {
+          if (!trusted(this.config)) {
+            throw new AuthenticationError(CLEARTEXT_REFUSED)
+          }
+          await this.send(message("p", cstring(this.config.password)))
+        } else if (method == 5) {
+          const inner = crypto.hash("md5", this.config.password + this.config.user)
+          const outer = crypto.hash("md5", inner + bytes.slice(m.body, 4, 8))
+          await this.send(message("p", cstring("md5" + outer)))
+        } else if (method == 10) {
+          const offered = bytes.slice(m.body, 4).split(NUL)
+          if (!offered.includes("SCRAM-SHA-256")) {
+            throw new AuthenticationError("the server offers no supported SASL method")
+          }
+          scram = { nonce: crypto.randomHex(18), signature: null }
+          scram.first = `n=,r=${scram.nonce}`
+          const first = "n,," + scram.first
+          await this.send(message("p", cstring("SCRAM-SHA-256") + int32(bytes.length(first)) + first))
+        } else if (method == 11 && scram != null) {
+          await this.send(message("p", this.scramProof(scram, bytes.slice(m.body, 4))))
+        } else if (method == 12 && scram != null && scram.signature != null) {
+          const reply = bytes.slice(m.body, 4)
+          if (!reply.startsWith("v=") || !crypto.timingSafeEqual(reply.slice(2), scram.signature)) {
+            throw new AuthenticationError("the server signature is wrong")
+          }
+          verified = true
+        } else {
+          throw new AuthenticationError(`unsupported authentication method ${method}`)
+        }
+        continue
+      }
+      if (m.type == "S") { this.parameter(m.body) }
+      else if (m.type == "K") { this.processId = read32(m.body, 0) }
+      else if (m.type == "Z") {
+        if (scram != null && !verified) { throw new AuthenticationError("SCRAM did not finish") }
+        this.serverVersion = this.parameters["server_version"] ?? ""
+        return
+      }
+    }
+  }
+
+  scramProof(scram, serverFirst) {
+    const attributes = {}
+    for (const part of serverFirst.split(",")) { attributes[part.slice(0, 1)] = part.slice(2) }
+    const nonce = attributes.r ?? ""
+    const iterations = Number.parse(attributes.i ?? "")
+    if (!nonce.startsWith(scram.nonce) || attributes.s == null || iterations == null) {
+      throw new AuthenticationError("invalid SCRAM challenge")
+    }
+    const salted = crypto.pbkdf2(this.config.password, crypto.base64Decode(attributes.s),
+      iterations, 32, "sha256")
+    const mac = (key, data) => bytes.fromHex(crypto.hmac("sha256", key, data))
+    const clientKey = mac(salted, "Client Key")
+    const storedKey = bytes.fromHex(crypto.hash("sha256", clientKey))
+    const final = `c=biws,r=${nonce}`
+    const signed = `${scram.first},${serverFirst},${final}`
+    scram.signature = crypto.base64Encode(mac(mac(salted, "Server Key"), signed))
+    const proof = bytes.xor(clientKey, mac(storedKey, signed))
+    return `${final},p=${crypto.base64Encode(proof)}`
+  }
+
+  parameter(body) {
+    const pair = body.split(NUL)
+    this.parameters[pair[0]] = pair[1]
+  }
+
+  // Collect replies until ReadyForQuery. A server error is thrown only after that.
+  async results(options) {
+    const asArray = options.rowMode == "array"
+    let result = makeResult("")
+    let last = result
+    let error = null
+    while (true) {
+      const m = await this.receive()
+      const body = m.body
+      switch (m.type) {
+        case "D": {
+          let at = 2
+          const values = []
+          for (const field of result.fields) {
+            const size = read32(body, at)
+            at += 4
+            if (size < 0) { values.push(null) }
+            else {
+              values.push(decode(field.type, bytes.slice(body, at, at + size)))
+              at += size
+            }
+          }
+          result.rows.push(makeRow(result.fields, values, asArray))
+        }
+        case "T": {
+          let at = 2
+          for (let i = 0; i < read16(body, 0); i++) {
+            const end = bytes.indexOf(body, NUL, at)
+            const name = bytes.slice(body, at, end)
+            result.fields.push({ name, type: read32(body, end + 7) })
+            at = end + 19
+          }
+        }
+        case "C": {
+          const words = body.split(NUL)[0].split(" ")
+          result.command = words[0]
+          const count = words.length > 1 ? Number.parse(words.at(-1)) : null
+          result.rowCount = count ?? result.rows.length
+          last = result
+          result = makeResult("")
+        }
+        case "E": {
+          const f = parseError(body)
+          // FATAL and PANIC close the session; no ReadyForQuery will follow
+          if (f.severity == "FATAL" || f.severity == "PANIC") {
+            throw new ConnectionError(f.message, f.code)
+          }
+          error = error ?? postgresError(f)
+        }
+        case "Z": {
+          this.inTransaction = body != "I"
+          if (error != null) { throw error }
+          return last
+        }
+        case "S": this.parameter(body)
+        case "G": {
+          // the extended protocol skips to the next Sync; the simple one must not get one
+          const sync = (options.extended ?? false) ? message("S", "") : ""
+          await this.send(message("f", cstring("COPY is not supported")) + sync)
+        }
+        case "H": error = error ?? new ConfigError("COPY is not supported")
+        case "1", "2", "n", "I", "N", "A", "t", "s", "d", "c": {}
+        default: throw new ProtocolError(`unexpected message '${m.type}'`)
+      }
+    }
+  }
+
+  async run(sql, params, options) {
+    if (params.length > 65535) { throw new ConfigError("at most 65535 parameters") }
+    const bound = [NUL, NUL, int16(0), int16(params.length)]
+    for (const value of params) {
+      if (value == null) {
+        bound.push(int32(-1))
+        continue
+      }
+      const data = encode(value)
+      bound.push(int32(bytes.length(data)))
+      bound.push(data)
+    }
+    bound.push(int16(0))
+    await this.send([
+      message("P", NUL + cstring(sql) + int16(0)),
+      message("B", bound.join("")),
+      message("D", "P" + NUL),
+      message("E", NUL + int32(0)),
+      message("S", ""),
+    ].join(""))
+    return await this.results({ ...options, extended: true })
+  }
+
+  async runScript(sql) {
+    await this.send(message("Q", cstring(sql)))
+    return await this.results({})
+  }
+
+  async runPing() {
+    await this.runScript("SELECT 1")
+  }
+
+  beginStatements(options) {
+    const levels = ["read committed", "repeatable read", "serializable"]
+    let sql = "BEGIN"
+    if (options.isolation != null) {
+      if (!levels.includes(options.isolation)) { throw new ConfigError("unknown isolation level") }
+      sql += ` ISOLATION LEVEL ${options.isolation.toUpperCase()}`
+    }
+    if (options.readOnly ?? false) { sql += " READ ONLY" }
+    return [sql]
+  }
+
+  async goodbye() {
+    if (!this.closed) { await this.sock.write(message("X", ""), 1000) }
+  }
+
+  escapeIdentifier(name) {
+    if (typeof name != "string" || name == "" || bytes.indexOf(name, NUL) >= 0) {
+      throw new ConfigError("invalid identifier")
+    }
+    return `"${name.replaceAll('"', '""')}"`
+  }
+}

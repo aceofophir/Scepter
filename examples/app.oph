@@ -1,0 +1,41 @@
+// A small API on Phoenix + Scepter. Put the two folders next to each other, then:
+//   DATABASE_URL=postgres://user:pass@127.0.0.1/db ophir examples/app.oph
+import { connect, createPool, UniqueViolationError, ScepterError } from "../scepter/scepter"
+import { phoenix, json, HttpError } from "../../phoenix-framework/phoenix/phoenix"
+
+const pool = createPool(process.env.DATABASE_URL, { max: 5, queryTimeout: 5000 })
+const pg = pool.config.driver == "postgres"
+const ph = (n) => pg ? `$${n}` : "?"
+
+await pool.exec(`CREATE TABLE IF NOT EXISTS users (
+  id ${pg ? "serial PRIMARY KEY" : "int AUTO_INCREMENT PRIMARY KEY"},
+  email varchar(200) NOT NULL UNIQUE)`)
+
+const app = phoenix()
+app.use(json())
+
+app.get("/users", async (req, res) => {
+  res.json((await pool.query("SELECT id, email FROM users ORDER BY id")).rows)
+})
+
+app.post("/users", async (req, res) => {
+  const email = req.body?.email
+  if (typeof email != "string") { throw new HttpError(400, "email is required") }
+  try {
+    await pool.query(`INSERT INTO users (email) VALUES (${ph(1)})`, [email])
+  } catch (e) {
+    if (e instanceof UniqueViolationError) { throw new HttpError(409, "email already registered") }
+    throw e
+  }
+  res.sendStatus(201)
+})
+
+app.use((err, req, res, next) => {
+  if (err instanceof ScepterError) {
+    console.error(`${err.name}: ${err.message}`)
+    return res.status(503).send("database unavailable")
+  }
+  return next(err)
+})
+
+app.listen(Number.parse(process.env.PORT ?? "3000"), (port) => console.log(`listening on ${port}`))

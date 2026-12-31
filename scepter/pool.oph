@@ -1,0 +1,125 @@
+// A fixed-size pool of connections.
+import { PoolError, ConfigError } from "./errors"
+import { check } from "./connection"
+
+export class Pool {
+  config = null
+  open = null            // function that makes a new connection
+  idle = []
+  waiting = []
+  size = 0
+  closed = false
+  drained = null
+
+  constructor(config, open) {
+    if (!Number.isInteger(config.max) || config.max < 1) { throw new ConfigError("max must be at least 1") }
+    this.config = config
+    this.open = open
+  }
+
+  stats() {
+    return { size: this.size, idle: this.idle.length, waiting: this.waiting.length }
+  }
+
+  async acquire() {
+    if (this.closed) { throw new PoolError("the pool is closed", "EPOOLCLOSED") }
+    while (this.idle.length > 0) {
+      const conn = this.idle.pop()
+      if (conn.isUsable()) { return conn }
+      conn.destroy()                     // the server closed it while it was idle
+      this.size--
+    }
+    if (this.size < this.config.max) { return await this.create() }
+    return await new Promise((resolve, reject) => {
+      const waiter = { resolve, reject, timer: null }
+      if (this.config.acquireTimeout > 0) {
+        waiter.timer = setTimeout(() => {
+          this.waiting = this.waiting.filter((w) => w != waiter)
+          reject(new PoolError("timed out waiting for a free connection", "EPOOLTIMEOUT"))
+        }, this.config.acquireTimeout)
+      }
+      this.waiting.push(waiter)
+    })
+  }
+
+  async create() {
+    this.size++
+    try {
+      return await this.open()
+    } catch (e) {
+      this.size--
+      this.refill()
+      if (this.closed && this.size == 0 && this.drained != null) { this.drained(true) }
+      throw e
+    }
+  }
+
+  // A slot came free while callers were waiting: open a connection for the first.
+  refill() {
+    if (this.waiting.length == 0 || this.size >= this.config.max) { return }
+    const waiter = this.waiting.shift()
+    clearTimeout(waiter.timer)
+    this.create().then((conn) => waiter.resolve(conn), (e) => waiter.reject(e))
+  }
+
+  release(conn) {
+    // a transaction opened by hand must not leak to the next user
+    if (conn.inTransaction) { conn.destroy() }
+    if (conn.closed) {
+      this.size--
+      this.refill()
+    } else if (this.closed) {
+      this.size--
+      conn.close()
+    } else if (this.waiting.length > 0) {
+      const waiter = this.waiting.shift()
+      clearTimeout(waiter.timer)
+      waiter.resolve(conn)
+    } else {
+      this.idle.push(conn)
+    }
+    if (this.closed && this.size == 0 && this.drained != null) { this.drained(true) }
+  }
+
+  // Borrow one connection for several statements that share session state.
+  async withConnection(work) {
+    const conn = await this.acquire()
+    try {
+      return await work(conn)
+    } finally {
+      this.release(conn)
+    }
+  }
+
+  async query(sql, params = [], options = {}) {
+    check(sql, params)
+    return await this.withConnection((c) => c.query(sql, params, options))
+  }
+
+  async exec(sql) {
+    return await this.withConnection((c) => c.exec(sql))
+  }
+
+  async transaction(work, options = {}) {
+    return await this.withConnection((c) => c.transaction(work, options))
+  }
+
+  async ping() {
+    return await this.withConnection((c) => c.ping())
+  }
+
+  // Refuses new work, then waits for borrowed connections to come back.
+  async close() {
+    if (this.closed) { return }
+    this.closed = true
+    for (const waiter of this.waiting.splice(0)) {
+      clearTimeout(waiter.timer)
+      waiter.reject(new PoolError("the pool was closed", "EPOOLCLOSED"))
+    }
+    for (const conn of this.idle.splice(0)) {
+      this.size--
+      await conn.close()
+    }
+    if (this.size > 0) { await new Promise((resolve) => { this.drained = resolve }) }
+  }
+}
