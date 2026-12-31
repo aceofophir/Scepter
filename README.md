@@ -2,9 +2,6 @@
 
 Async PostgreSQL, MariaDB and MySQL drivers written in OphirScript.
 
-**Needs the patched Ophir shipped with it.** Stock Ophir 0.2.0 has no TCP sockets.
-Build it with `./build.sh`. TLS and password hashing load OpenSSL 3 at run time.
-
 ```javascript
 import { connect, createPool, blob, UniqueViolationError } from "./scepter/scepter"
 
@@ -100,6 +97,7 @@ serialization failures and lock timeouts.
 
 ## Limits
 
+- Required OphirScript 0.3.0
 - **A timed-out statement may still finish on the server**, so a write can commit after you see
   `TimeoutError`. Check before retrying.
 - Results are read fully into memory. No streaming, `COPY`, `LISTEN/NOTIFY` or cancellation.
