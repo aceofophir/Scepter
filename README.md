@@ -1,3 +1,5 @@
+<img width="379" height="377" alt="scepter" src="https://github.com/user-attachments/assets/8e16aac5-8695-4e52-9ada-0853d77f0288" />
+
 # Scepter
 
 Async PostgreSQL, MariaDB and MySQL drivers written in OphirScript.
